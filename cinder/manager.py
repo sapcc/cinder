@@ -51,6 +51,10 @@ This module provides Manager, a base class for managers.
 
 """
 
+import threading
+from typing import Callable
+
+import eventlet
 from eventlet import greenpool
 from eventlet import tpool
 from oslo_config import cfg
@@ -161,12 +165,105 @@ class Manager(base.Base, PeriodicTasks):
 
 
 class ThreadPoolManager(Manager):
+    """Manager class that provides a managed thread pool.
+
+    Tasks spawned via _add_to_threadpool() will be waited on during
+    graceful shutdown, ensuring in-flight operations complete before
+    the service terminates.
+
+    Task dispatch uses an eventlet GreenPool (cooperative greenthreads in a
+    single OS thread).  New tasks are rejected once shutdown has been
+    signaled, and cleanup_threadpool() drains the pool before the process
+    exits.
+
+    NOTE(epoxy): SAP's Epoxy release still runs cinder under eventlet, so
+    async task dispatch deliberately uses an eventlet GreenPool. Upstream
+    has deprecated the eventlet executor and plans to remove it in favor
+    of the threading executor; that migration will be handled upstream.
+    """
+
     def __init__(self, *args, **kwargs):
+        # Use eventlet GreenPool for async task dispatch. Green threads
+        # are cooperative (same OS process/thread) so they don't block
+        # process exit and don't require thread-safe DB access patterns.
+        # The graceful shutdown drain (pool.waitall in Service._drain_pool)
+        # waits for all spawned greenthreads to complete.
         self._tp = greenpool.GreenPool()
+        self._shutdown_event = threading.Event()
         super(ThreadPoolManager, self).__init__(*args, **kwargs)
 
-    def _add_to_threadpool(self, func, *args, **kwargs):
+    def _add_to_threadpool(self, func: Callable, *args, **kwargs):
+        """Spawn a task in the green thread pool.
+
+        Tasks spawned here will be waited on during graceful shutdown
+        via pool.waitall() in Service._drain_pool().
+
+        Shutdown coordination: the shutdown flag is checked before and after
+        spawning.  The check and spawn are not atomic in the cooperative
+        scheduler when the pool is saturated (spawn_n yields inside its
+        semaphore acquire), so the post-spawn check makes a task that slips
+        in after shutdown is signaled visible rather than silent.  A task
+        that slips in is still waited on by cleanup_threadpool(), so no work
+        is lost.
+
+        :param func: The function to execute
+        :param args: Positional arguments to pass to the function
+        :param kwargs: Keyword arguments to pass to the function
+        :returns: True if spawned, None if rejected (shutdown in progress)
+        """
+        if self._shutdown_event.is_set():
+            LOG.warning(
+                "Rejecting threadpool task during shutdown: %s",
+                func.__name__)
+            return None
+
         self._tp.spawn_n(func, *args, **kwargs)
+
+        if self._shutdown_event.is_set():
+            LOG.warning(
+                "Threadpool task %s was spawned while shutdown was "
+                "signaled; it will still be waited on during drain.",
+                func.__name__)
+
+        return True
+
+    def signal_shutdown(self) -> None:
+        """Signal that shutdown is in progress.
+
+        After this is called, new tasks submitted via _add_to_threadpool()
+        will be rejected. Existing tasks will continue to run.
+
+        New RPC work is not stopped here. That happens in Phase 1 of
+        Service.stop(), which calls rpcserver.stop(): the consumer stops and
+        undelivered messages stay on the queue for the replacement pod. Work
+        that arrives in the short window before the consumer stops simply
+        runs and is drained along with everything else, which is why there is
+        no per-method rejection guard.
+        """
+        LOG.info("Shutdown signaled, rejecting new threadpool tasks")
+        self._shutdown_event.set()
+
+    def cleanup_threadpool(self) -> None:
+        """Cleanup the green thread pool and prepare for potential restart.
+
+        Should be called during service shutdown after pool.waitall() has
+        drained in-flight RPC handlers. Waits for any remaining spawned
+        greenthreads and resets the pool.
+
+        After cleanup, a fresh pool is created so the manager is ready
+        for reuse if the service is restarted (e.g., oslo.service
+        ProcessLauncher with restart_method='mutate' will fork a new child
+        that inherits this object and calls start() again).
+        """
+        LOG.info("Waiting for green thread pool to drain")
+        self._tp.waitall()
+        LOG.info("Green thread pool drained")
+
+        # Re-create the pool and reset shutdown state so the manager
+        # is ready if the service is restarted.
+        self._tp = greenpool.GreenPool()
+        self._shutdown_event.clear()
+        LOG.info("Green thread pool re-initialized for potential restart")
 
 
 class SchedulerDependentManager(ThreadPoolManager):
@@ -230,7 +327,13 @@ class SchedulerDependentManager(ThreadPoolManager):
 class CleanableManager(object):
     def do_cleanup(self,
                    context: context.RequestContext,
-                   cleanup_request: objects.CleanupRequest) -> None:
+                   cleanup_request: objects.CleanupRequest,
+                   skip_fresh: bool = False) -> bool:
+        """Reset resources left mid-operation by a previous service instance.
+
+        :returns: True if any entry was left alone because it looked fresh,
+                  i.e. another instance may still be working on it.
+        """
         LOG.info('Initiating service %s cleanup',
                  cleanup_request.service_id)
 
@@ -238,6 +341,7 @@ class CleanableManager(object):
         # this very moment.
         until = cleanup_request.until or timeutils.utcnow()
         keep_entry: bool = False
+        skipped_fresh: bool = False
 
         to_clean = db.worker_get_all(
             context,
@@ -247,6 +351,20 @@ class CleanableManager(object):
             until=until)
 
         for clean in to_clean:
+            # Skip worker entries that are being actively heartbeated.
+            # During graceful shutdown, the set_workers decorator keeps
+            # touching updated_at every 10s. If the entry is fresh
+            # (< service_down_time), the operation is still in progress
+            # on the draining pod — don't reset it.
+            # Only applied during init_host startup (skip_fresh=True) to
+            # avoid interfering with a draining pod's in-flight operations.
+            if skip_fresh:
+                age = (timeutils.utcnow()
+                       - clean.updated_at).total_seconds()
+                if age < CONF.service_down_time:
+                    skipped_fresh = True
+                    continue
+
             original_service_id = clean.service_id
             original_time = clean.updated_at
             # Try to do a soft delete to mark the entry as being cleaned up
@@ -312,6 +430,7 @@ class CleanableManager(object):
                 LOG.warning('Could not remove worker entry %s.', clean.id)
 
         LOG.info('Service %s cleanup completed.', cleanup_request.service_id)
+        return skipped_fresh
 
     def _do_cleanup(self, ctxt: context.RequestContext, vo_resource) -> bool:
         return False
@@ -320,4 +439,29 @@ class CleanableManager(object):
         ctxt = context.get_admin_context()
         self.service_id = service_id
         cleanup_request = objects.CleanupRequest(service_id=service_id)
-        self.do_cleanup(ctxt, cleanup_request)
+        skipped_fresh = self.do_cleanup(ctxt, cleanup_request,
+                                        skip_fresh=True)
+        # skip_fresh above cannot tell a draining pod from a killed one: both
+        # leave entries heartbeated seconds ago, so both are skipped. A
+        # draining pod keeps heartbeating them and needs them left alone,
+        # while a killed pod's entries are orphaned, and nothing else would
+        # ever claim them, leaving volumes stuck in 'deleting'. So keep
+        # re-running the pass until nothing is fresh: a draining pod may live
+        # for the whole grace period, which is far longer than one retry.
+        # Nothing skipped means there is nothing to wait for.
+        if skipped_fresh:
+            eventlet.spawn_after(CONF.service_down_time + 10,
+                                 self._delayed_cleanup, ctxt, cleanup_request)
+
+    def _delayed_cleanup(self, ctxt, cleanup_request):
+        """Repeat the cleanup pass until no entry looks in progress."""
+        try:
+            skipped_fresh = self.do_cleanup(ctxt, cleanup_request,
+                                            skip_fresh=True)
+        except Exception:
+            LOG.exception('Delayed cleanup for service %s failed',
+                          cleanup_request.service_id)
+            return
+        if skipped_fresh:
+            eventlet.spawn_after(CONF.service_down_time + 10,
+                                 self._delayed_cleanup, ctxt, cleanup_request)

@@ -556,6 +556,8 @@ class BackupUserMessagesTest(test.TestCase):
         mock_detach.side_effect = exception.InvalidBackup(
             reason="test reason")
 
+        # Outside of graceful shutdown a detach failure must still fail the
+        # restore so the caller is told the target volume may be attached.
         self.assertRaises(
             exception.InvalidBackup, manager.restore_backup,
             fake_context, fake_backup, fake.VOLUME_ID, False)

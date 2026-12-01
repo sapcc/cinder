@@ -39,6 +39,14 @@ class VolumeCleanupTestCase(base.BaseVolumeTestCase):
         self.service_id = 1
         self.mock_object(service.Service, 'service_id', self.service_id)
         self.patch('cinder.volume.volume_utils.clear_volume', autospec=True)
+        # Run threadpool tasks synchronously so cleanup assertions don't
+        # race with the async ThreadPoolExecutor.
+        self.mock_object(self.volume, '_add_to_threadpool',
+                         side_effect=lambda f, *a, **kw: f(*a, **kw))
+        # Disable freshness check so freshly-created test worker entries
+        # are cleaned up (in production, stuck workers are old enough to
+        # pass the service_down_time threshold).
+        self.override_config('service_down_time', 0)
 
     def _assert_workers_are_removed(self):
         workers = db.worker_get_all(self.context, read_deleted='yes')
@@ -57,6 +65,25 @@ class VolumeCleanupTestCase(base.BaseVolumeTestCase):
         volume.refresh()
         self.assertEqual("available", volume.status)
         self._assert_workers_are_removed()
+
+    def test_do_cleanup_skips_fresh_worker_at_default_window(self):
+        """A worker heartbeated just now may belong to a draining pod."""
+        self.override_config('service_down_time', 60)
+        volume = tests_utils.create_volume(self.context, status='creating',
+                                           size=0, host=CONF.host)
+        db.worker_create(self.context, resource_type='Volume',
+                         resource_id=volume.id, status=volume.status,
+                         service_id=self.service_id)
+
+        skipped = self.volume.do_cleanup(
+            self.context,
+            objects.CleanupRequest(service_id=self.service_id),
+            skip_fresh=True)
+
+        self.assertTrue(skipped)
+        volume.refresh()
+        self.assertEqual("creating", volume.status)
+        self.assertEqual(1, len(db.worker_get_all(self.context)))
 
     @mock.patch('cinder.manager.CleanableManager.init_host')
     def test_init_host_clears_uploads_in_use_volume(self, init_host_mock):

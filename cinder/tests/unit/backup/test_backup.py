@@ -20,6 +20,7 @@ from unittest import mock
 import uuid
 
 import ddt
+import eventlet
 from eventlet import tpool
 from os_brick.initiator.connectors import fake as fake_connectors
 from oslo_config import cfg
@@ -61,6 +62,10 @@ class BaseBackupTest(test.TestCase):
         self.backup_mgr.host = 'testhost'
         self.backup_mgr.is_initialized = True
         self.ctxt = context.get_admin_context()
+        self.addCleanup(self._cleanup_threadpool)
+        # init_host schedules the retrying cleanup pass; don't let a real
+        # timer fire during a later test.
+        self.mock_object(manager.eventlet, 'spawn_after')
 
         paths = ['cinder.volume.rpcapi.VolumeAPI.delete_snapshot',
                  'cinder.volume.rpcapi.VolumeAPI.delete_volume',
@@ -74,6 +79,12 @@ class BaseBackupTest(test.TestCase):
             self.volume_patches[name] = mock.patch(path)
             self.volume_mocks[name] = self.volume_patches[name].start()
             self.addCleanup(self.volume_patches[name].stop)
+
+    def _cleanup_threadpool(self):
+        """Ensure the manager's GreenPool is drained after each test."""
+        tp = getattr(self.backup_mgr, '_tp', None)
+        if tp is not None and hasattr(tp, 'waitall'):
+            tp.waitall()
 
     def _create_backup_db_entry(self, volume_id=str(uuid.uuid4()),
                                 restore_volume_id=None,
@@ -243,6 +254,9 @@ class BackupTestCase(BaseBackupTest):
 
         self.override_config('backup_service_inithost_offload', False)
         self.override_config('periodic_interval', 0)
+        # Disable freshness check so freshly-created test backups are
+        # cleaned up (in production, stuck backups are old enough to pass).
+        self.override_config('service_down_time', 0)
 
         vol1_id = self._create_volume_db_entry()
         self._create_volume_attach(vol1_id)
@@ -305,11 +319,74 @@ class BackupTestCase(BaseBackupTest):
             self.ctxt, temp_vol)
         self.assertTrue(self.volume_mocks['detach_volume'].called)
 
+    def test_cleanup_one_backup_skips_fresh_entry(self):
+        """A backup heartbeated moments ago may still be running elsewhere."""
+        backup = self._create_backup_db_entry(
+            status=fields.BackupStatus.CREATING)
+
+        skipped = self.backup_mgr._cleanup_one_backup(
+            self.ctxt, backup, skip_fresh=True)
+
+        self.assertTrue(skipped)
+        backup.refresh()
+        self.assertEqual(fields.BackupStatus.CREATING, backup.status)
+
+    def test_cleanup_one_backup_resets_stale_entry(self):
+        """A backup whose heartbeat stopped is reset."""
+        backup = self._create_backup_db_entry(
+            status=fields.BackupStatus.CREATING)
+        stale = timeutils.utcnow() - timeutils.datetime.timedelta(
+            seconds=2 * CONF.service_down_time)
+        db.backup_update(self.ctxt, backup.id, {'updated_at': stale})
+        backup.refresh()
+
+        skipped = self.backup_mgr._cleanup_one_backup(
+            self.ctxt, backup, skip_fresh=True)
+
+        self.assertFalse(skipped)
+        backup.refresh()
+        self.assertEqual(fields.BackupStatus.ERROR, backup.status)
+
+    def test_heartbeat_touches_the_backup_row(self):
+        """While an operation runs, its row is kept fresh."""
+        backup = self._create_backup_db_entry(
+            status=fields.BackupStatus.CREATING)
+        self.mock_object(backup, 'save')
+        self.backup_mgr._start_heartbeat(self.ctxt, backup, 'create',
+                                         fields.BackupStatus.CREATING)
+        self.addCleanup(self.backup_mgr._stop_heartbeat, backup.id, True)
+
+        # The heartbeat ticks as soon as the main greenthread yields.
+        eventlet.sleep(0.3)
+
+        self.assertIn(backup.id, self.backup_mgr._heartbeats)
+        self.assertTrue(backup.save.called)
+        self.assertIsNotNone(backup.updated_at)
+
+        self.backup_mgr._stop_heartbeat(backup.id, wait=True)
+        self.assertNotIn(backup.id, self.backup_mgr._heartbeats)
+
+    @mock.patch('cinder.objects.Backup.get_by_id')
+    def test_heartbeat_forgets_itself_when_row_is_gone(self, mock_get):
+        """A heartbeat that ends on its own leaves nothing behind."""
+        mock_get.side_effect = exception.NotFound()
+        backup = self._create_backup_db_entry(
+            status=fields.BackupStatus.CREATING)
+        self.backup_mgr._start_heartbeat(self.ctxt, backup, 'create',
+                                         fields.BackupStatus.CREATING)
+
+        eventlet.sleep(0.3)
+
+        self.assertNotIn(backup.id, self.backup_mgr._heartbeats)
+
     @mock.patch('cinder.objects.backup.BackupList.get_all_by_host')
     @mock.patch('cinder.manager.ThreadPoolManager._add_to_threadpool')
     def test_init_host_with_service_inithost_offload(self,
                                                      mock_add_threadpool,
                                                      mock_get_all_by_host):
+        # Disable freshness check so the freshly-created test backups are
+        # cleaned up (in production, stuck backups are old enough to pass).
+        self.override_config('service_down_time', 0)
         vol1_id = self._create_volume_db_entry()
         db.volume_update(self.ctxt, vol1_id, {'status': 'available'})
         backup1 = self._create_backup_db_entry(
@@ -410,12 +487,14 @@ class BackupTestCase(BaseBackupTest):
         mock_backup_cleanup = self.mock_object(
             self.backup_mgr, '_cleanup_one_backup')
         mock_backup_cleanup.side_effect = [Exception]
+        mock_backup_cleanup.return_value = False
 
         mock_temp_cleanup = self.mock_object(
             self.backup_mgr, '_cleanup_temp_volumes_snapshots_for_one_backup')
         mock_temp_cleanup.side_effect = [Exception]
 
-        self.assertIsNone(
+        # An exception in every pass still means nothing was left fresh.
+        self.assertFalse(
             self.backup_mgr._cleanup_incomplete_backup_operations(
                 self.ctxt))
 
