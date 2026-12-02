@@ -128,7 +128,8 @@ class NetAppCmodeNfsDriver(
 
         # Performance monitoring library
         self.perf_library = perf_cmode.PerformanceCmodeLibrary(
-            self.zapi_client)
+            self.zapi_client,
+            enabled=self.configuration.netapp_enable_performance_metrics)
 
     def _update_zapi_client(self, backend_name):
         """Set cDOT API client for the specified config backend stanza name."""
@@ -592,7 +593,8 @@ class NetAppCmodeNfsDriver(
             # Add utilization data
             utilization = self.perf_library.get_node_utilization_for_pool(
                 ssc_vol_name)
-            pool['utilization'] = na_utils.round_down(utilization)
+            if utilization is not None:
+                pool['utilization'] = na_utils.round_down(utilization)
             pool['filter_function'] = filter_function
             pool['goodness_function'] = goodness_function
             netapp_server_fqdn = self.configuration.netapp_server_hostname
@@ -624,14 +626,11 @@ class NetAppCmodeNfsDriver(
             LOG.info('Pool state for volume %s: %s',
                      ssc_vol_name, pool['pool_state'])
 
-            # SAP: config-driven drain. A pool is forced down on every stats
-            # update when either the whole backend is draining
-            # (drain_pools = True) or the pool's share is listed in
-            # pool_drain_list, unless a user has manually flipped it to 'up'
-            # (pool_state stored in the flexvol comment by the set_pool_state
-            # API).
-            drain_share = nfs_share in self.configuration.pool_drain_list
-            if self.configuration.drain_pools or drain_share:
+            # SAP: config-driven drain. Any pool listed in pool_drain_list is
+            # forced down on every stats update, unless a user has manually
+            # flipped it to 'up' (pool_state stored in the flexvol comment by
+            # the set_pool_state API).
+            if nfs_share in self.configuration.pool_drain_list:
                 manually_up = bool(pool_info) and (
                     pool_info.get('pool_state') == 'up')
                 if not manually_up:
