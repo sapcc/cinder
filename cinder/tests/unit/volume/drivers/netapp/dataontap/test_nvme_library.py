@@ -98,7 +98,7 @@ class NetAppNVMeStorageLibraryTestCase(test.TestCase):
         fake_client.vserver = 'fake_vserver'
         self.mock_object(dot_utils, 'get_client_for_backend',
                          return_value=fake_client)
-
+        self.library.configuration.netapp_enable_performance_metrics = False
         self.library.do_setup(mock.Mock())
 
         self.assertTrue(mock_check_flags.called)
@@ -108,6 +108,8 @@ class NetAppNVMeStorageLibraryTestCase(test.TestCase):
         self.assertEqual('linux', self.library.host_type)
         dot_utils.get_client_for_backend.assert_called_once_with(
             'fake_backend', force_rest=True)
+        self.assertFalse(
+            perf_cmode.PerformanceCmodeLibrary.call_args.kwargs['enabled'])
 
     def test_check_for_setup_error(self):
         self.mock_object(self.library, '_get_flexvol_to_pool_map',
@@ -521,10 +523,14 @@ class NetAppNVMeStorageLibraryTestCase(test.TestCase):
     @ddt.data({'cluster_credentials': False,
                'report_provisioned_capacity': False},
               {'cluster_credentials': True,
-               'report_provisioned_capacity': True})
+               'report_provisioned_capacity': True},
+              {'cluster_credentials': True,
+               'report_provisioned_capacity': True,
+               'utilization': None})
     @ddt.unpack
     def test_get_pool_stats(self, cluster_credentials,
-                            report_provisioned_capacity):
+                            report_provisioned_capacity,
+                            utilization=30.0):
         self.library.using_cluster_credentials = cluster_credentials
         conf = self.library.configuration
         conf.netapp_driver_reports_provisioned_capacity = (
@@ -555,7 +561,7 @@ class NetAppNVMeStorageLibraryTestCase(test.TestCase):
         self.library.reserved_percentage = 5
         self.library.max_over_subscription_ratio = 10
         self.library.perf_library.get_node_utilization_for_pool = (
-            mock.Mock(return_value=30.0))
+            mock.Mock(return_value=utilization))
         mock_capacities = {
             'size-total': 10737418240.0,
             'size-available': 2147483648.0,
@@ -603,7 +609,7 @@ class NetAppNVMeStorageLibraryTestCase(test.TestCase):
             'free_capacity_gb': 2.0,
             'netapp_dedupe_used_percent': 55.0,
             'netapp_aggregate_used_percent': 45,
-            'utilization': 30.0,
+            'utilization': utilization,
             'filter_function': 'filter',
             'goodness_function': 'goodness',
             'thick_provisioning_support': True,
@@ -621,6 +627,8 @@ class NetAppNVMeStorageLibraryTestCase(test.TestCase):
         }]
         if report_provisioned_capacity:
             expected[0].update({'provisioned_capacity_gb': 5.0})
+        if utilization is None:
+            expected[0].pop('utilization')
 
         if not cluster_credentials:
             expected[0].update({
