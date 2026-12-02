@@ -867,6 +867,95 @@ class AdminActionsTest(BaseAdminTest):
         self._migrate_volume_exec(self.ctx, volume, host, expected_status,
                                   lock_volume=lock_volume)
 
+    @mock.patch.object(rpcapi.VolumeAPI, 'get_capabilities',
+                       return_value={})
+    def test_migrate_in_use_volume_same_shard_succeeds(self, mock_caps):
+        """In-use volume may be migrated within the same shard (host)."""
+        # src host 'test', dst host 'test' — same shard, cross-shard check
+        # passes regardless of KVM status.  The running service is on 'test'
+        # so get_capabilities is mocked to avoid an RPC timeout.
+        volume = self._migrate_volume_prep()
+        volume.status = 'in-use'
+        # pool != provider_location => not KVM, but same shard so allowed.
+        volume.host = 'test'
+        volume.provider_location = 'different_location'
+        volume.save()
+
+        # Destination is on the same host shard ('test') but different backend.
+        db.service_create(self.ctx,
+                          {'host': 'test@backend2',
+                           'topic': constants.VOLUME_TOPIC,
+                           'binary': constants.VOLUME_BINARY,
+                           'created_at': timeutils.utcnow()})
+        self._migrate_volume_exec(self.ctx, volume,
+                                  'test@backend2', HTTPStatus.ACCEPTED)
+
+    def test_migrate_in_use_volume_cross_shard_non_kvm_fails(self):
+        """In-use, non-KVM volume must not be migrated across shards."""
+        volume = self._migrate_volume_prep()
+        volume.status = 'in-use'
+        # pool != provider_location => not KVM
+        volume.host = 'test@backend#SomePool'
+        volume.provider_location = 'different_location'
+        volume.save()
+
+        # 'test2' is a different host/shard.
+        self._migrate_volume_exec(self.ctx, volume,
+                                  'test2', HTTPStatus.BAD_REQUEST)
+
+    @mock.patch.object(rpcapi.VolumeAPI, 'get_capabilities',
+                       return_value={})
+    def test_migrate_in_use_volume_cross_shard_kvm_succeeds(self, mock_caps):
+        """In-use KVM volume (pool == provider_location) may cross shards."""
+        volume = self._migrate_volume_prep()
+        volume.status = 'in-use'
+        # KVM is detected when pool extracted from host == provider_location.
+        # Use 'test#<pool>' so the host part is 'test', matching the running
+        # service, to avoid an RPC timeout on get_capabilities.
+        netapp_pool = '10.0.0.1:/vol/nfs_pool'
+        volume.host = 'test#' + netapp_pool
+        volume.provider_location = netapp_pool
+        volume.save()
+
+        # 'test2' is a different host/shard; allowed because KVM detected.
+        self._migrate_volume_exec(self.ctx, volume,
+                                  'test2', HTTPStatus.ACCEPTED)
+
+    def test_migrate_in_use_volume_provider_location_in_host_non_kvm_fails(
+            self):
+        """Old (pre-fix) check: provider_location substring in host string.
+
+        The old code used ``provider_location in host`` which matched whenever
+        the provider_location string appeared anywhere inside the full host
+        string (e.g. 'test@backend#pool' contains 'est').  The fix checks
+        pool == provider_location exactly.  This test verifies that a volume
+        whose provider_location happens to be a substring of the host string
+        but does NOT equal the pool is correctly treated as non-KVM and
+        therefore rejected on a cross-shard migration.
+        """
+        volume = self._migrate_volume_prep()
+        volume.status = 'in-use'
+        # provider_location 'test' is a substring of host but != pool 'mypool'
+        volume.host = 'test@backend#mypool'
+        volume.provider_location = 'test'
+        volume.save()
+
+        # Cross-shard migration must be rejected — pool != provider_location.
+        self._migrate_volume_exec(self.ctx, volume,
+                                  'test2', HTTPStatus.BAD_REQUEST)
+
+    def test_migrate_in_use_volume_no_pool_in_host_non_kvm_fails(self):
+        """Host without a pool component gives pool=None, so KVM=False."""
+        volume = self._migrate_volume_prep()
+        volume.status = 'in-use'
+        # Host has no '#pool' part → extract_host(..., 'pool') returns None.
+        volume.host = 'test@backend'
+        volume.provider_location = 'some_location'
+        volume.save()
+
+        self._migrate_volume_exec(self.ctx, volume,
+                                  'test2', HTTPStatus.BAD_REQUEST)
+
     def _migrate_volume_comp_exec(self, ctx, volume, new_volume, error,
                                   expected_status, expected_id, no_body=False):
         req = webob.Request.blank('/v3/%s/volumes/%s/action' % (
