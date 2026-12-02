@@ -122,6 +122,32 @@ class NetAppNfsDriverTestCase(test.TestCase):
         get_capacity.assert_has_calls([
             mock.call(flexvol_path=fake.EXPORT_PATH)])
 
+    def test_get_capacity_info_uses_combined_flexgroup_read(self):
+        get_capacity = self.driver.zapi_client.get_flexvol_capacity
+        get_capacity.return_value = {
+            'size-total': 100, 'size-available': 10,
+            'aggregate': ['aggr1', 'aggr2'],
+        }
+        self.zapi_client.get_aggregate_capacities.return_value = {
+            'aggr1': {'size-available': 50},
+            'aggr2': {'size-available': 20},
+        }
+        self.driver.configuration.netapp_nfs_report_aggr_free_capacity = True
+
+        self.assertEqual((100, 70),
+                         self.driver._get_capacity_info(fake.NFS_SHARE))
+        get_capacity.assert_called_once_with(
+            flexvol_path=fake.EXPORT_PATH, include_aggregates=True)
+        self.zapi_client.get_flexvol.assert_not_called()
+
+    def test_get_capacity_info_rejects_missing_aggregate_membership(self):
+        self.driver.zapi_client.get_flexvol_capacity.return_value = {
+            'size-total': 100, 'size-available': 10, 'aggregate': []}
+        self.driver.configuration.netapp_nfs_report_aggr_free_capacity = True
+
+        self.assertRaises(exception.VolumeBackendAPIException,
+                          self.driver._get_capacity_info, fake.NFS_SHARE)
+
     def test_get_pool(self):
         pool = self.driver.get_pool({'provider_location': 'fake-share'})
 
