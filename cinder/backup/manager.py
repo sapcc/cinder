@@ -32,10 +32,12 @@ Volume backups can be created, restored, deleted and listed.
 """
 
 import contextlib
+import datetime
 import os
 import typing
 
 from castellan import key_manager
+import eventlet
 from eventlet import tpool
 from oslo_config import cfg
 from oslo_log import log as logging
@@ -123,10 +125,18 @@ class BackupManager(manager.SchedulerDependentManager):
 
     target = messaging.Target(version=RPC_API_VERSION)
 
+    # [GS] A heartbeat keeps a backup row fresh (see _start_heartbeat). After
+    # this many seconds it gives up, so an operation that is wedged for good
+    # stops looking alive and a later cleanup pass can reset it.
+    # shortcut: one hour is a guess; raise it if a driver legitimately needs
+    # more for a single create or restore.
+    HEARTBEAT_MAX_SECONDS = 3600
+
     def __init__(self, *args, **kwargs):
         self.az = CONF.storage_availability_zone
         self.backup_rpcapi = backup_rpcapi.BackupAPI()
         self.volume_rpcapi = volume_rpcapi.VolumeAPI()
+        self._heartbeats = {}
         super(BackupManager, self).__init__(*args, **kwargs)
         self.is_initialized = False
         self._set_tpool_size(CONF.backup_native_threads_pool_size)
@@ -149,10 +159,20 @@ class BackupManager(manager.SchedulerDependentManager):
         self.setup_backup_backend(ctxt)
 
         try:
-            self._cleanup_incomplete_backup_operations(ctxt)
+            skipped_fresh = self._cleanup_incomplete_backup_operations(ctxt)
         except Exception:
             # Don't block startup of the backup service.
             LOG.exception("Problem cleaning incomplete backup operations.")
+        else:
+            # The pass above skips rows that are still fresh. During a rolling
+            # update the previous pod is often still draining, so those rows
+            # may stay fresh for its whole grace period and nothing would ever
+            # claim them after it dies. Re-run the pass until it finds nothing
+            # fresh; the owner's own heartbeat is what tells us it is gone.
+            # Nothing was skipped means there is nothing to re-run for.
+            if skipped_fresh:
+                eventlet.spawn_after(CONF.service_down_time + 10,
+                                     self._delayed_cleanup, ctxt)
 
         # Migrate any ConfKeyManager keys based on fixed_key to the currently
         # configured key manager.
@@ -184,9 +204,86 @@ class BackupManager(manager.SchedulerDependentManager):
         self.backup_rpcapi = backup_rpcapi.BackupAPI()
         self.volume_rpcapi = volume_rpcapi.VolumeAPI()
 
+    def _start_heartbeat(self, context, backup, op, protected_status):
+        """Keep a backup row fresh while an operation runs in this pod.
+
+        The replacement pod's startup cleanup skips rows updated within
+        ``service_down_time``, because it cannot tell a draining pod from a
+        killed one. Touching ``updated_at`` is what marks this row as being
+        worked on, so the operation is not reset underneath us.
+
+        Stops when the row leaves ``protected_status`` (a create is finished
+        by a later RPC handler, which may run in another backup process) or
+        when HEARTBEAT_MAX_SECONDS have passed.
+        """
+        stop = eventlet.event.Event()
+
+        def _beat():
+            try:
+                deadline = (timeutils.utcnow() + datetime.timedelta(
+                    seconds=self.HEARTBEAT_MAX_SECONDS))
+                interval = max(1.0, CONF.service_down_time / 6.0)
+                while not stop.ready():
+                    try:
+                        current = objects.Backup.get_by_id(context, backup.id)
+                    except exception.NotFound:
+                        return
+                    except Exception:
+                        # Retry on the next interval, don't die silently.
+                        LOG.warning("Failed to read backup %s while "
+                                    "heartbeating it during %s", backup.id, op)
+                        current = backup
+                    if current.status != protected_status:
+                        return
+                    try:
+                        # save() only writes changed fields, so bump
+                        # updated_at explicitly; a plain save() is a no-op.
+                        backup.updated_at = timeutils.utcnow()
+                        backup.save()
+                    except Exception:
+                        # A silent heartbeat means the row goes stale and
+                        # another pod may reset it, so surface the failure.
+                        LOG.warning("Failed to heartbeat backup %s during %s; "
+                                    "it may be reset as stale", backup.id, op)
+                    if timeutils.utcnow() > deadline:
+                        LOG.warning("Stopped heartbeating backup %s during %s "
+                                    "after %s seconds", backup.id, op,
+                                    self.HEARTBEAT_MAX_SECONDS)
+                        return
+                    # Sleep in short increments so the stop event is noticed
+                    # promptly; save() still only runs once per interval.
+                    slept = 0.0
+                    while slept < interval:
+                        if stop.ready():
+                            return
+                        eventlet.sleep(0.1)
+                        slept += 0.1
+            finally:
+                # The greenthread is the only one that knows it has stopped.
+                # Drop our own entry so an operation that never reaches
+                # _stop_heartbeat cannot leave it behind.
+                entry = self._heartbeats.get(backup.id)
+                if entry and entry[0] is stop:
+                    self._heartbeats.pop(backup.id, None)
+
+        self._heartbeats[backup.id] = (stop, eventlet.spawn(_beat))
+
+    def _stop_heartbeat(self, backup_id, wait=False):
+        heartbeat = self._heartbeats.pop(backup_id, None)
+        if heartbeat:
+            stop, thread = heartbeat
+            stop.send()
+            if wait:
+                thread.wait()
+
     @utils.synchronized('cleanup_incomplete_backups_%s' % SERVICE_PGRP,
                         external=True, delay=0.1)
-    def _cleanup_incomplete_backup_operations(self, ctxt):
+    def _cleanup_incomplete_backup_operations(self, ctxt) -> bool:
+        """Reset backups left incomplete by a previous pod.
+
+        :returns: True if any backup was left alone because it looked fresh,
+                  i.e. another pod may still be working on it.
+        """
         # Only the first launched process should do the cleanup, the others
         # have waited on the lock for the first one to finish the cleanup and
         # can now continue with the start process.
@@ -194,16 +291,18 @@ class BackupManager(manager.SchedulerDependentManager):
             LOG.debug("Process #%s %sskips cleanup.",
                       self._process_number,
                       '(pgid=%s) ' % SERVICE_PGRP if SERVICE_PGRP else '')
-            return
+            return False
 
         LOG.info("Cleaning up incomplete backup operations.")
 
         # TODO(smulcahy) implement full resume of backup and restore
         # operations on restart (rather than simply resetting)
         backups = objects.BackupList.get_all_by_host(ctxt, self.host)
+        skipped_fresh = False
         for backup in backups:
             try:
-                self._cleanup_one_backup(ctxt, backup)
+                skipped_fresh |= self._cleanup_one_backup(ctxt, backup,
+                                                          skip_fresh=True)
             except Exception:
                 LOG.exception("Problem cleaning up backup %(bkup)s.",
                               {'bkup': backup['id']})
@@ -214,6 +313,18 @@ class BackupManager(manager.SchedulerDependentManager):
                 LOG.exception("Problem cleaning temp volumes and "
                               "snapshots for backup %(bkup)s.",
                               {'bkup': backup['id']})
+        return skipped_fresh
+
+    def _delayed_cleanup(self, ctxt):
+        """Repeat the startup cleanup until no backup looks in progress."""
+        try:
+            skipped_fresh = self._cleanup_incomplete_backup_operations(ctxt)
+        except Exception:
+            LOG.exception("Delayed backup cleanup failed")
+            return
+        if skipped_fresh:
+            eventlet.spawn_after(CONF.service_down_time + 10,
+                                 self._delayed_cleanup, ctxt)
 
     def _cleanup_one_volume(self, ctxt, volume_id):
         try:
@@ -253,7 +364,24 @@ class BackupManager(manager.SchedulerDependentManager):
             snapshot.status = fields.SnapshotStatus.AVAILABLE
             snapshot.save()
 
-    def _cleanup_one_backup(self, ctxt, backup):
+    def _cleanup_one_backup(self, ctxt, backup, skip_fresh=False) -> bool:
+        # [GS] If the backup entry is fresh, the old pod is still actively
+        # draining and we should not interfere. Only applied during
+        # init_host startup (skip_fresh=True).
+        if skip_fresh:
+            now = timeutils.utcnow(with_timezone=True)
+            # updated_at has no insert default (oslo_db TimestampMixin only
+            # sets it on update), so a backup that has not been heartbeated
+            # yet falls back to created_at.
+            updated = backup.updated_at or backup.created_at
+            if (updated and hasattr(updated, 'tzinfo')
+                    and updated.tzinfo is None):
+                updated = updated.replace(
+                    tzinfo=datetime.timezone.utc)
+            age = ((now - updated).total_seconds()
+                   if updated else 9999)
+            if age < CONF.service_down_time:
+                return True
         if backup['status'] == fields.BackupStatus.CREATING:
             LOG.info('Resetting backup %s to error (was creating).',
                      backup['id'])
@@ -292,6 +420,7 @@ class BackupManager(manager.SchedulerDependentManager):
                          backup.id)
                 backup.status = fields.BackupStatus.ERROR_DELETING
                 backup.save()
+        return False
 
     def _detach_all_attachments(self, ctxt, volume):
         attachments = volume['volume_attachment'] or []
@@ -440,8 +569,18 @@ class BackupManager(manager.SchedulerDependentManager):
             backup.service = self.driver_name
             backup.save()
 
+            # The actual copy runs in continue_backup/_finish_backup, possibly
+            # long enough that the row would otherwise look stale to a
+            # replacement pod's startup cleanup.
+            self._start_heartbeat(context, backup, 'create',
+                                  fields.BackupStatus.CREATING)
+
             # Start backup, then continue_backup, then finish_backup
-            self._start_backup(context, backup, volume)
+            try:
+                self._start_backup(context, backup, volume)
+            except Exception:
+                self._stop_heartbeat(backup.id)
+                raise
         except Exception as err:
             with excutils.save_and_reraise_exception():
                 if snapshot_id:
@@ -567,6 +706,7 @@ class BackupManager(manager.SchedulerDependentManager):
                                 message_field.Detail.DETACH_ERROR)
         except Exception as err:
             with excutils.save_and_reraise_exception():
+                self._stop_heartbeat(backup.id)
                 if snapshot:
                     snapshot.status = fields.SnapshotStatus.AVAILABLE
                     snapshot.save()
@@ -599,6 +739,7 @@ class BackupManager(manager.SchedulerDependentManager):
     @action_track.track_decorator(action_track.ACTION_VOLUME_BACKUP)
     @volume_utils.trace
     def _finish_backup(self, context, backup, volume, updates):
+        self._stop_heartbeat(backup.id)
         volume_id = backup.volume_id
         snapshot_id = backup.snapshot_id
         previous_status = volume.get('previous_status', None)
@@ -756,6 +897,10 @@ class BackupManager(manager.SchedulerDependentManager):
             raise exception.InvalidBackup(reason=err)
 
         canceled = False
+        # [GS] Heartbeat the backup row so the replacement pod's init_host
+        # does not reset the backup while this pod is still draining.
+        self._start_heartbeat(context, backup, 'restore',
+                              fields.BackupStatus.RESTORING)
         try:
             self._run_restore(context, backup, volume, volume_is_new)
         except exception.BackupRestoreCancel:
@@ -773,6 +918,8 @@ class BackupManager(manager.SchedulerDependentManager):
                                 else fields.VolumeStatus.ERROR_RESTORING)})
                 backup.status = fields.BackupStatus.AVAILABLE
                 backup.save()
+        finally:
+            self._stop_heartbeat(backup.id, wait=True)
 
         if canceled:
             volume.status = fields.VolumeStatus.ERROR
@@ -886,10 +1033,16 @@ class BackupManager(manager.SchedulerDependentManager):
                 self._detach_device(context, attach_info, volume, properties,
                                     force=True)
             except Exception:
+                LOG.exception("_detach_device failed during restore cleanup")
                 if not message_created:
                     self.message_api.create_from_request_context(
                         context,
                         detail=message_field.Detail.DETACH_ERROR)
+                # Always re-raise, including during shutdown: otherwise the
+                # restore reports success and the volume goes 'available'
+                # with a live export still pointing at this pod.  Re-raising
+                # ends only this handler; oslo.messaging contains handler
+                # exceptions, so the rest of the drain is not abandoned.
                 raise
 
         # Regardless of whether the restore was successful, do some

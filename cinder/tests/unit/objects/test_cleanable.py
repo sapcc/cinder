@@ -16,6 +16,8 @@
 import inspect
 from unittest import mock
 
+import eventlet
+
 from cinder import context
 from cinder import exception
 from cinder.objects import cleanable
@@ -336,6 +338,33 @@ class TestCleanable(test_objects.BaseObjectsTestCase):
             status='cleanable',
             orm_worker=worker)
         self.assertEqual(worker, backup.worker)
+
+    @mock.patch('cinder.db.worker_update', autospec=True)
+    @mock.patch('cinder.db.worker_get', autospec=True)
+    def test_set_workers_heartbeats_while_call_runs(self, mock_get,
+                                                    mock_update):
+        """The worker entry is refreshed for as long as the call runs."""
+        service.Service.service_id = mock.sentinel.service_id
+        mock_get.return_value.cleaning = False
+        backup = Backup(_context=self.context, status='cleanable',
+                        id=mock.sentinel.id)
+
+        @Backup.set_workers
+        def slow_call(arg):
+            eventlet.sleep(0.2)
+
+        slow_call(backup)
+
+        # set_worker writes with kwargs; heartbeat calls carry none.
+        heartbeats = [c for c in mock_update.call_args_list if not c.kwargs]
+        self.assertGreaterEqual(len(heartbeats), 1)
+        self.assertEqual((self.context, mock_get.return_value.id),
+                         heartbeats[0].args)
+
+        # The heartbeat is stopped before the call returns.
+        calls_after = mock_update.call_count
+        eventlet.sleep(0.2)
+        self.assertEqual(calls_after, mock_update.call_count)
 
     @mock.patch('cinder.db.worker_update', autospec=True)
     @mock.patch('cinder.db.worker_get', autospec=True)
