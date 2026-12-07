@@ -2747,9 +2747,12 @@ class NetAppCmodeNfsDriverTestCase(test.TestCase):
         self.driver.netapp_vserver = fake.VSERVER_NAME
         mock_migrate_volume_ontap_assisted = self.mock_object(
             self.driver, 'migrate_volume_ontap_assisted', return_value={})
+        mock_is_flexgroup = self.mock_object(
+            self.driver, '_is_flexgroup', return_value=False)
         vol_fields = {
             'id': fake.VOLUME_ID,
             'name': fake.VOLUME_NAME,
+            'host': fake.HOST_STRING,
             'status': fields.VolumeStatus.AVAILABLE
         }
         fake_vol = fake_volume.fake_volume_obj(ctx, **vol_fields)
@@ -2757,10 +2760,35 @@ class NetAppCmodeNfsDriverTestCase(test.TestCase):
         result = self.driver.migrate_volume(ctx, fake_vol,
                                             fake.DEST_HOST_STRING)
 
+        mock_is_flexgroup.assert_called_once_with(host=fake.HOST_STRING)
         mock_migrate_volume_ontap_assisted.assert_called_once_with(
             fake_vol, fake.DEST_HOST_STRING, fake.BACKEND_NAME,
             fake.VSERVER_NAME)
         self.assertEqual({}, result)
+
+    def test_migrate_volume_flexgroup(self):
+        ctx = mock.Mock()
+        self.driver.backend_name = fake.BACKEND_NAME
+        self.driver.netapp_vserver = fake.VSERVER_NAME
+        mock_migrate_volume_ontap_assisted = self.mock_object(
+            self.driver, 'migrate_volume_ontap_assisted', return_value={})
+        mock_is_flexgroup = self.mock_object(
+            self.driver, '_is_flexgroup', return_value=True)
+        vol_fields = {
+            'id': fake.VOLUME_ID,
+            'name': fake.VOLUME_NAME,
+            'host': fake.HOST_STRING,
+            'status': fields.VolumeStatus.AVAILABLE
+        }
+        fake_vol = fake_volume.fake_volume_obj(ctx, **vol_fields)
+
+        migrated, updates = self.driver.migrate_volume(ctx, fake_vol,
+                                                       fake.DEST_HOST_STRING)
+
+        mock_is_flexgroup.assert_called_once_with(host=fake.HOST_STRING)
+        mock_migrate_volume_ontap_assisted.assert_not_called()
+        self.assertFalse(migrated)
+        self.assertEqual({}, updates)
 
     def test_migrate_volume_not_in_available_status(self):
         ctx = mock.Mock()
