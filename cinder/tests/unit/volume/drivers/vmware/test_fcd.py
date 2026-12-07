@@ -1740,3 +1740,51 @@ class VMwareVStorageObjectDriverTestCase(test.TestCase):
         volume.update.assert_called_once_with(
             {'provider_location': 'tgt-fcd@qtree_tgt'})
         self.assertEqual(['save', 'delete_fcd'], call_order)
+
+    @mock.patch.object(FCD_DRIVER, '_register_kmip_key_id', return_value=None)
+    @mock.patch.object(FCD_DRIVER, '_get_disk_type', return_value='thin')
+    @mock.patch.object(FCD_DRIVER, '_select_ds_for_volume')
+    @mock.patch.object(FCD_DRIVER, 'volumeops')
+    def test_migrate_unattached_qtree_swap_failure_preserves_target_fcd(
+            self, vops, select_ds_for_volume, get_disk_type, reg_kmip):
+        volume = self._create_volume_obj()
+        ctxt = mock.sentinel.context
+        dest_host = 'host2@vmware_fcd#qtree_tgt'
+        fcd_loc = mock.Mock()
+        remote_api = self._setup_qtree_migration_mocks(
+            vops, select_ds_for_volume)
+        exc = cinder_exceptions.VolumeBackendAPIException(data='swap failed')
+        exc.qtree_swap_sent = True
+        vops.migrate_unattached_qtree.side_effect = exc
+
+        self.assertRaises(
+            cinder_exceptions.VolumeBackendAPIException,
+            self._driver._migrate_unattached,
+            ctxt, dest_host, volume, fcd_loc, cross_vc=True)
+
+        remote_api.delete_fcd.assert_not_called()
+        vops.delete_fcd.assert_not_called()
+
+    @mock.patch.object(FCD_DRIVER, '_register_kmip_key_id', return_value=None)
+    @mock.patch.object(FCD_DRIVER, '_get_disk_type', return_value='thin')
+    @mock.patch.object(FCD_DRIVER, '_select_ds_for_volume')
+    @mock.patch.object(FCD_DRIVER, 'volumeops')
+    def test_migrate_unattached_qtree_source_delete_failure_keeps_success(
+            self, vops, select_ds_for_volume, get_disk_type, reg_kmip):
+        volume = mock.MagicMock()
+        volume.id = self.VOL_ID
+        volume.name = 'volume-%s' % self.VOL_ID
+        volume.size = self.VOL_SIZE
+        ctxt = mock.sentinel.context
+        dest_host = 'host2@vmware_fcd#qtree_tgt'
+        fcd_loc = mock.Mock()
+        self._setup_qtree_migration_mocks(vops, select_ds_for_volume)
+        vops.delete_fcd.side_effect = vexc.VimConnectionException('gone')
+
+        res = self._driver._migrate_unattached(
+            ctxt, dest_host, volume, fcd_loc, cross_vc=True)
+
+        self.assertEqual((True, None), res)
+        volume.update.assert_called_once_with(
+            {'provider_location': 'tgt-fcd@qtree_tgt'})
+        volume.save.assert_called_once_with()

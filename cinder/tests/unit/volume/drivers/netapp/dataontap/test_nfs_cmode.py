@@ -21,6 +21,7 @@ import uuid
 
 import ddt
 from os_brick.remotefs import remotefs as remotefs_brick
+import oslo_messaging as messaging
 from oslo_utils.secretutils import md5
 from oslo_utils import timeutils
 from oslo_utils import units
@@ -2843,25 +2844,45 @@ class NetAppCmodeNfsDriverTestCase(test.TestCase):
 
         self.driver._swap_files(fake.FLEXVOL, fake.VOLUME_NAME, new_file)
 
-    def test_remote_swap_files_rejects_expired_request(self):
+    def test_remote_sap_swap_files_with_timestamp_rejects_expired_request(
+            self):
         service = netapp_remote.SAPNetappDriverRemoteService(self.driver)
         mock_swap = self.mock_object(self.driver, '_swap_files_rpc')
-        expired_ts = (timeutils.utcnow() -
-                      datetime.timedelta(seconds=601)).isoformat()
-        ctxt = context.RequestContext(is_admin=True, timestamp=expired_ts)
+        ctxt = context.RequestContext(is_admin=True)
+        sent_at = (timeutils.utcnow() -
+                   datetime.timedelta(seconds=601)).isoformat()
 
         self.assertRaises(
             na_utils.NetAppDriverException,
-            service.swap_files,
+            service.sap_swap_files_with_timestamp,
             ctxt, fake.FLEXVOL, fake.VOLUME_NAME, 'new-file',
-            fake.VSERVER_NAME)
+            fake.VSERVER_NAME, sent_at)
         mock_swap.assert_not_called()
 
-    def test_remote_swap_files_executes_fresh_request(self):
+    def test_remote_sap_swap_files_with_timestamp_executes_fresh_request(self):
         service = netapp_remote.SAPNetappDriverRemoteService(self.driver)
         mock_swap = self.mock_object(self.driver, '_swap_files_rpc')
-        ctxt = context.RequestContext(is_admin=True,
-                                      timestamp=timeutils.utcnow())
+        ctxt = context.RequestContext(is_admin=True)
+        sent_at = timeutils.utcnow().isoformat()
+
+        service.sap_swap_files_with_timestamp(
+            ctxt, fake.FLEXVOL, fake.VOLUME_NAME, 'new-file',
+            fake.VSERVER_NAME, sent_at)
+        mock_swap.assert_called_once_with(
+            flexvol_name=fake.FLEXVOL,
+            original_file=fake.VOLUME_NAME,
+            new_file='new-file',
+            vserver=fake.VSERVER_NAME)
+
+    def test_remote_swap_files_ignores_request_timestamp(self):
+        # Senders that predate the timestamp argument call this method. The
+        # original API request timestamp must not make their swaps expire.
+        service = netapp_remote.SAPNetappDriverRemoteService(self.driver)
+        mock_swap = self.mock_object(self.driver, '_swap_files_rpc')
+        ctxt = context.RequestContext(
+            is_admin=True,
+            timestamp=(timeutils.utcnow() -
+                       datetime.timedelta(seconds=601)).isoformat())
 
         service.swap_files(ctxt, fake.FLEXVOL, fake.VOLUME_NAME, 'new-file',
                            fake.VSERVER_NAME)
@@ -2932,3 +2953,70 @@ class NetAppCmodeNfsDriverTestCase(test.TestCase):
         self.driver.terminate_connection(fake.NFS_VOLUME, None)
 
         self.driver._get_flexvol_name_for_share.assert_not_called()
+
+
+class SAPNetappDriverRemoteApiTestCase(test.TestCase):
+
+    def setUp(self):
+        super(SAPNetappDriverRemoteApiTestCase, self).setUp()
+        self.api = netapp_remote.SAPNetappDriverRemoteApi()
+        self.cctxt = mock.Mock()
+        self.get_cctxt = self.mock_object(
+            self.api, '_get_cctxt', return_value=self.cctxt)
+        self.ctxt = context.RequestContext(is_admin=True)
+        self.now = timeutils.utcnow()
+        self.mock_object(netapp_remote.timeutils, 'utcnow',
+                         return_value=self.now)
+
+    def _swap_files(self):
+        return self.api.swap_files(
+            self.ctxt, 'host@backend', fake.FLEXVOL, fake.VOLUME_NAME,
+            'new-file', fake.VSERVER_NAME)
+
+    def test_swap_files_uses_timestamp_rpc(self):
+        self.cctxt.call.return_value = mock.sentinel.result
+
+        result = self._swap_files()
+
+        self.assertEqual(mock.sentinel.result, result)
+        self.get_cctxt.assert_called_once_with(host='host@backend')
+        self.cctxt.call.assert_called_once_with(
+            self.ctxt, 'sap_swap_files_with_timestamp',
+            sent_at=self.now.isoformat(),
+            vol_name=fake.FLEXVOL,
+            original_file=fake.VOLUME_NAME,
+            new_file='new-file',
+            vserver=fake.VSERVER_NAME)
+        self.assertFalse(hasattr(self.ctxt, 'sap_swap_files_ts'))
+
+    def test_swap_files_falls_back_for_old_receiver(self):
+        self.cctxt.call.side_effect = [
+            messaging.RemoteError(exc_type='NoSuchMethod'),
+            mock.sentinel.result,
+        ]
+
+        result = self._swap_files()
+
+        self.assertEqual(mock.sentinel.result, result)
+        self.cctxt.call.assert_has_calls([
+            mock.call(
+                self.ctxt, 'sap_swap_files_with_timestamp',
+                sent_at=self.now.isoformat(),
+                vol_name=fake.FLEXVOL,
+                original_file=fake.VOLUME_NAME,
+                new_file='new-file',
+                vserver=fake.VSERVER_NAME),
+            mock.call(
+                self.ctxt, 'swap_files',
+                vol_name=fake.FLEXVOL,
+                original_file=fake.VOLUME_NAME,
+                new_file='new-file',
+                vserver=fake.VSERVER_NAME),
+        ])
+
+    def test_swap_files_does_not_fall_back_for_other_remote_errors(self):
+        self.cctxt.call.side_effect = messaging.RemoteError(
+            exc_type='NetAppDriverException')
+
+        self.assertRaises(messaging.RemoteError, self._swap_files)
+        self.cctxt.call.assert_called_once()

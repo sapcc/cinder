@@ -1408,7 +1408,11 @@ class VMwareVStorageObjectDriver(vmdk.VMwareVcVmdkDriver):
                                                             context)
                 except messaging.MessagingTimeout:
                     raise
-                except Exception:
+                except Exception as exc:
+                    # Only an untouched target disk may be deleted: if the
+                    # swap was sent, the data may already sit in it.
+                    if getattr(exc, 'qtree_swap_sent', False):
+                        raise
                     with excutils.save_and_reraise_exception():
                         try:
                             self._remote_api.delete_fcd(
@@ -1420,7 +1424,15 @@ class VMwareVStorageObjectDriver(vmdk.VMwareVcVmdkDriver):
                 volume.update({'provider_location': prov_loc})
                 volume.save()
                 # delete the source fcd after migration complete
-                self.volumeops.delete_fcd(fcd_loc)
+                try:
+                    self.volumeops.delete_fcd(fcd_loc)
+                except Exception:
+                    # The volume already points at the new disk; failing the
+                    # migration here would bind it to a host that cannot
+                    # reach that disk.
+                    LOG.warning("Failed to delete source FCD of volume %s "
+                                "after qtree migration to %s.",
+                                volume.id, prov_loc)
                 return (True, None)
             else:
                 self.volumeops.relocate_fcd(fcd_loc, ds_ref, volume.name,

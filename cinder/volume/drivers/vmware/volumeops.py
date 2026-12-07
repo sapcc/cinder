@@ -2792,11 +2792,18 @@ class VMwareVolumeOps(object):
                                         tgt_flat_file)
         LOG.debug("Moving src file %(src_file)s to %(dst_file)s",
                   {'src_file': source_path, 'dst_file': destination_path})
-        netapp_api.swap_files(context, host=netapp_host,
-                              vol_name=netapp_vol,
-                              original_file=destination_path,
-                              new_file=source_path,
-                              vserver=vserver)
+        try:
+            netapp_api.swap_files(context, host=netapp_host,
+                                  vol_name=netapp_vol,
+                                  original_file=destination_path,
+                                  new_file=source_path,
+                                  vserver=vserver)
+        except Exception as exc:
+            # ONTAP may have renamed both files even though the answer was
+            # lost, so the target disk may already hold the volume data and
+            # must not be deleted by the caller.
+            exc.qtree_swap_sent = True
+            raise
 
     def set_qos(self, context, ds_ref, netapp_api, netapp_host,
                 vmdk_path,
