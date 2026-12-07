@@ -1472,6 +1472,12 @@ class NetAppCmodeNfsDriver(
                      "migration.")
             return False, {}
 
+        is_flexgroup = self._is_flexgroup(host=volume['host'])
+        if is_flexgroup:
+            # At the moment we have no support for copy/move operations
+            # Failing back to host based copy
+            return False, {}
+
         return self.migrate_volume_ontap_assisted(
             volume, host, self.backend_name, self.configuration.netapp_vserver)
 
