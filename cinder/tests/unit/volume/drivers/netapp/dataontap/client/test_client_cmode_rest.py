@@ -1200,8 +1200,8 @@ class NetAppRestCmodeClientTestCase(test.TestCase):
             self.client, 'send_request',
             side_effect=[response1, response2])
 
-        result = self.client.get_performance_counter_info(object_name,
-                                                          counter_name)
+        result = self.client.get_performance_counter_info_zapi(object_name,
+                                                               counter_name)
 
         expected = {
             'name': 'cp_phase_times',
@@ -1246,8 +1246,8 @@ class NetAppRestCmodeClientTestCase(test.TestCase):
             self.client, 'send_request',
             side_effect=[response1, response2])
 
-        result = self.client.get_performance_counter_info(object_name,
-                                                          counter_name)
+        result = self.client.get_performance_counter_info_zapi(object_name,
+                                                               counter_name)
 
         expected = {
             'name': 'cp_phase_times',
