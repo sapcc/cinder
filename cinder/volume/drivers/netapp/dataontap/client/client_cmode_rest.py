@@ -941,7 +941,7 @@ class RestClient(object, metaclass=volume_utils.TraceWrapperMetaclass):
         except netapp_api.NaApiError as e:
             LOG.warning('Failed to invoke EMS. %s', e)
 
-    def get_performance_counter_info(self, object_name, counter_name):
+    def get_performance_counter_info_zapi(self, object_name, counter_name):
         """Gets info about one or more Data ONTAP performance counters."""
 
         # NOTE(nahimsouza): This conversion is nedeed because different names
