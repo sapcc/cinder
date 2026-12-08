@@ -22,6 +22,7 @@ from oslo_utils import units
 from oslo_vmware import exceptions
 from oslo_vmware import vim_util
 
+from cinder import exception as cinder_exceptions
 from cinder.tests.unit import test
 from cinder.tests.unit.volume.drivers.vmware import fake as vmware_fake
 from cinder.volume.drivers.vmware import exceptions as vmdk_exceptions
@@ -2398,6 +2399,51 @@ class VolumeOpsTestCase(test.TestCase):
             datastore=ds_ref,
             profile=[exp_profile_spec])
         self.session.wait_for_task(task)
+
+    @mock.patch.object(volumeops.VMwareVolumeOps, 'get_vmdk_path_for_fcd')
+    @mock.patch.object(volumeops.VMwareVolumeOps, '_get_mount_path')
+    def test_migrate_unattached_qtree(self, get_mount_path,
+                                      get_vmdk_path_for_fcd):
+        fcd_loc = mock.Mock()
+        get_mount_path.return_value = '10.0.0.1:/vol1/qtree_src'
+        get_vmdk_path_for_fcd.return_value = '[qtree_src] vol-uuid/src.vmdk'
+        tgt_ds_mpath = '/vol1/qtree_tgt'
+        new_disk_path = '[qtree_tgt] vol-uuid/tgt.vmdk'
+        netapp_api = mock.Mock()
+        netapp_api.get_vserver_for_ip.return_value = mock.sentinel.vserver
+        ctxt = mock.sentinel.context
+        netapp_host = 'host@backend'
+
+        self.vops.migrate_unattached_qtree(
+            fcd_loc, tgt_ds_mpath, new_disk_path, netapp_api,
+            netapp_host, ctxt)
+
+        netapp_api.swap_files.assert_called_once_with(
+            ctxt, host=netapp_host, vol_name='vol1',
+            original_file='qtree_tgt/vol-uuid/tgt-flat.vmdk',
+            new_file='qtree_src/vol-uuid/src-flat.vmdk',
+            vserver=mock.sentinel.vserver)
+
+    @mock.patch.object(volumeops.VMwareVolumeOps, 'get_vmdk_path_for_fcd')
+    @mock.patch.object(volumeops.VMwareVolumeOps, '_get_mount_path')
+    def test_migrate_unattached_qtree_swap_failure_is_marked(
+            self, get_mount_path, get_vmdk_path_for_fcd):
+        fcd_loc = mock.Mock()
+        get_mount_path.return_value = '10.0.0.1:/vol1/qtree_src'
+        get_vmdk_path_for_fcd.return_value = '[qtree_src] vol-uuid/src.vmdk'
+        netapp_api = mock.Mock()
+        netapp_api.get_vserver_for_ip.return_value = mock.sentinel.vserver
+        netapp_api.swap_files.side_effect = (
+            cinder_exceptions.VolumeBackendAPIException(data='lost answer'))
+
+        try:
+            self.vops.migrate_unattached_qtree(
+                fcd_loc, '/vol1/qtree_tgt', '[qtree_tgt] vol-uuid/tgt.vmdk',
+                netapp_api, 'host@backend', mock.sentinel.context)
+        except cinder_exceptions.VolumeBackendAPIException as exc:
+            self.assertTrue(getattr(exc, 'qtree_swap_sent', False))
+        else:
+            self.fail('swap failure was not raised')
 
 
 class VirtualDiskPathTest(test.TestCase):
