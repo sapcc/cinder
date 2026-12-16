@@ -18,6 +18,7 @@
 from unittest import mock
 
 import ddt
+import eventlet
 from oslo_utils import units
 from oslo_vmware import exceptions
 from oslo_vmware import vim_util
@@ -2398,6 +2399,79 @@ class VolumeOpsTestCase(test.TestCase):
             datastore=ds_ref,
             profile=[exp_profile_spec])
         self.session.wait_for_task(task)
+
+
+class RelocateOneDiskTest(test.TestCase):
+
+    MOCK_TOOZ = False
+
+    def setUp(self):
+        super(RelocateOneDiskTest, self).setUp()
+        self.session = mock.MagicMock()
+        self.session.vim.service_content.about.instanceUuid = 'vc-uuid'
+        self.session.vim.client.factory.create.side_effect = (
+            lambda *args: mock.Mock())
+        self.session.invoke_api.side_effect = self._invoke_api
+        self.session.wait_for_task.side_effect = self._wait_for_task
+        self.vops = volumeops.VMwareVolumeOps(
+            self.session, 100, mock.sentinel.extension_key,
+            mock.sentinel.extension_type, mock.Mock(vmware_host_ip='vsphere'),
+            mock.Mock())
+        self.vm = vim_util.get_moref('vm-1', 'VirtualMachine')
+        self.old_ds = vim_util.get_moref('datastore-1', 'Datastore')
+        self.new_ds = vim_util.get_moref('datastore-2', 'Datastore')
+        self.vm_name = 'instance'
+        self.disk_ds = {'vol-1': self.old_ds, 'vol-2': self.old_ds}
+
+    def _disk_devices(self, vm):
+        return [mock.Mock(key=volume_id,
+                          backing=mock.Mock(uuid=volume_id, datastore=ds))
+                for volume_id, ds in self.disk_ds.items()]
+
+    def _disk_by_uuid(self, vm, volume_id):
+        return next(disk for disk in self._disk_devices(vm)
+                    if disk.backing.uuid == volume_id)
+
+    def _invoke_api(self, module, method, *args, **kwargs):
+        if method == 'get_object_property':
+            return self.vm_name
+        if method == 'Rename_Task':
+            return 'rename', kwargs['newName']
+        if method == 'RelocateVM_Task':
+            return 'relocate', kwargs['spec']
+
+    def _wait_for_task(self, task):
+        # Let the other migration run while the task is in progress.
+        eventlet.sleep(0)
+        kind, arg = task
+        if kind == 'rename':
+            self.vm_name = arg
+        else:
+            for locator in arg.disk:
+                self.disk_ds[locator.diskId] = locator.datastore
+
+    @mock.patch.object(volumeops.VMwareVolumeOps,
+                       '_create_relocate_spec_disk_locator')
+    @mock.patch.object(volumeops.VMwareVolumeOps, 'get_disk_by_uuid')
+    @mock.patch.object(volumeops.VMwareVolumeOps, '_get_disk_devices')
+    def test_relocate_one_disk_same_vm_concurrently(
+            self, get_disk_devices, get_disk_by_uuid, create_locator):
+        get_disk_devices.side_effect = self._disk_devices
+        get_disk_by_uuid.side_effect = self._disk_by_uuid
+        create_locator.side_effect = (
+            lambda ds, disk_type, disk, profile_id: mock.Mock(
+                diskId=disk.key, datastore=ds))
+
+        rp = vim_util.get_moref('resgroup-1', 'ResourcePool')
+        threads = [eventlet.spawn(self.vops.relocate_one_disk, self.vm,
+                                  self.new_ds, rp, volume_id)
+                   for volume_id in ('vol-1', 'vol-2')]
+        for thread in threads:
+            thread.wait()
+
+        self.assertEqual({'vol-1': self.new_ds, 'vol-2': self.new_ds},
+                         self.disk_ds)
+        self.assertEqual('instance', self.vm_name)
 
 
 class VirtualDiskPathTest(test.TestCase):

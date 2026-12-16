@@ -26,6 +26,7 @@ from oslo_vmware import exceptions
 from oslo_vmware.objects import datastore as ds_obj
 from oslo_vmware import vim_util
 
+from cinder import coordination
 from cinder.i18n import _
 from cinder.volume.drivers.vmware import exceptions as vmdk_exceptions
 from cinder.volume import volume_utils
@@ -1142,6 +1143,22 @@ class VMwareVolumeOps(object):
         :param disk_type: destination disk type
         :param profile_id: Id of the storage profile
         """
+        # The relocate spec pins the VM's other disks to the datastores they
+        # are on when it is built, and the VM is renamed for the move, so
+        # moves of disks of the same VM must not overlap.
+        lock_name = 'vmware-relocate-disk-%s-%s' % (
+            self._session.vim.service_content.about.instanceUuid,
+            vim_util.get_moref_value(ownervm))
+
+        @coordination.synchronized(lock_name)
+        def _relocate_locked():
+            self._relocate_one_disk(ownervm, datastore, resource_pool,
+                                    volume_id, disk_type, profile_id)
+
+        _relocate_locked()
+
+    def _relocate_one_disk(self, ownervm, datastore, resource_pool,
+                           volume_id, disk_type, profile_id):
         rename_vm = self.rename_backing
         # reusing existing vm rename function for the customer vm
         disk_devices = self._get_disk_devices(ownervm)
