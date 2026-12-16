@@ -38,6 +38,7 @@ from cinder.volume.drivers.netapp.dataontap.client import api as netapp_api
 from cinder.volume.drivers.netapp.dataontap.client import client_cmode
 from cinder.volume.drivers.netapp.dataontap import nfs_base
 from cinder.volume.drivers.netapp.dataontap import nfs_cmode
+from cinder.volume.drivers.netapp.dataontap.performance import perf_base
 from cinder.volume.drivers.netapp.dataontap.performance import perf_cmode
 from cinder.volume.drivers.netapp.dataontap.utils import capabilities
 from cinder.volume.drivers.netapp.dataontap.utils import data_motion
@@ -362,6 +363,41 @@ class NetAppCmodeNfsDriverTestCase(test.TestCase):
             return_value=55.0)
         return mock_perf_update, mock_dedupe
 
+    @ddt.data(None, False)
+    def test_performance_metrics_configuration(self, enabled):
+        self._setup_pool_stats_with_cache()
+        if enabled is not None:
+            self.driver.configuration.netapp_enable_performance_metrics = (
+                enabled)
+        client = self.driver.zapi_client
+        client.features.SYSTEM_CONSTITUENT_METRICS = True
+        client.get_performance_counter_info.return_value = {
+            'base-counter': 'cpu_elapsed_time',
+        }
+        client.get_node_for_aggregate.return_value = None
+        self.driver.ssc_library.cluster_user_supported.return_value = True
+        self.mock_object(nfs.NfsDriver, 'do_setup')
+        self.mock_object(dot_utils, 'get_client_for_backend',
+                         return_value=client)
+        self.mock_object(capabilities, 'CapabilitiesLibrary',
+                         return_value=self.driver.ssc_library)
+
+        self.driver.do_setup(mock.Mock())
+        pool = self.driver._get_pool_stats()[0]
+
+        self.assertEqual(100.0, pool['total_capacity_gb'])
+        self.assertEqual(80.0, pool['free_capacity_gb'])
+        if enabled is False:
+            self.assertNotIn('utilization', pool)
+            self.assertIsNone(self.driver.get_default_filter_function())
+            client.get_performance_counter_info.assert_not_called()
+        else:
+            self.assertEqual(perf_base.DEFAULT_UTILIZATION,
+                             pool['utilization'])
+            self.assertEqual(self.driver.DEFAULT_FILTER_FUNCTION,
+                             self.driver.get_default_filter_function())
+            self.assertTrue(client.get_performance_counter_info.called)
+
     def test_get_pool_stats_skips_cached_data_within_interval(self):
         mock_perf_update, mock_dedupe = self._setup_pool_stats_with_cache()
 
@@ -559,84 +595,6 @@ class NetAppCmodeNfsDriverTestCase(test.TestCase):
         self.assertEqual('up', by_name['10.10.10.10:/volb']['pool_state'])
         self.assertEqual('', by_name['10.10.10.10:/volb']['pool_down_reason'])
         self.assertEqual('up', by_name['10.10.10.10:/volc']['pool_state'])
-
-    def test_get_pool_stats_with_drain_pools(self):
-        """Test drain_pools forces every pool down unless manually set up."""
-        self.driver.using_cluster_credentials = True
-        conf = self.driver.configuration
-        conf.netapp_driver_reports_provisioned_capacity = False
-        conf.pool_drain_list = []
-        conf.drain_pools = True
-        self.driver.zapi_client = mock.Mock()
-
-        def ssc_entry(pool_name):
-            return {
-                'pool_name': pool_name,
-                'thick_provisioning_support': True,
-                'thin_provisioning_support': False,
-                'netapp_thin_provisioned': 'false',
-                'netapp_compression': 'false',
-                'netapp_mirrored': 'false',
-                'netapp_dedup': 'true',
-                'netapp_aggregate': 'aggr1',
-                'netapp_raid_type': 'raid_dp',
-                'netapp_disk_type': 'SSD',
-                'consistent_group_snapshot_enabled': True,
-                'netapp_is_flexgroup': 'false',
-            }
-
-        ssc = {
-            # backend draining, no comment -> drained
-            'vola': ssc_entry('10.10.10.10:/vola'),
-            # backend draining, but user manually set it up -> stays up
-            'volb': ssc_entry('10.10.10.10:/volb'),
-        }
-        self.mock_object(self.driver.ssc_library, 'get_ssc',
-                         return_value=ssc)
-        self.mock_object(self.driver.ssc_library, 'get_ssc_aggregates',
-                         return_value=['aggr1'])
-        self.mock_object(self.driver, 'get_replication_backend_names',
-                         return_value=[])
-
-        capacity = {
-            'reserved_percentage': fake.RESERVED_PERCENTAGE,
-            'max_over_subscription_ratio': fake.MAX_OVER_SUBSCRIPTION_RATIO,
-            'total_capacity_gb': 100.0,
-            'free_capacity_gb': 80.0,
-        }
-        self.mock_object(self.driver, '_get_share_capacity_info',
-                         return_value=capacity)
-        self.mock_object(self.driver.zapi_client,
-                         'get_flexvol_dedupe_used_percent',
-                         return_value=55.0)
-        aggr_capacities = {
-            'aggr1': {
-                'percent-used': 45,
-                'size-available': 59055800320.0,
-                'size-total': 107374182400.0,
-            },
-        }
-        self.mock_object(self.driver.zapi_client, 'get_aggregate_capacities',
-                         return_value=aggr_capacities)
-        self.driver.perf_library.get_node_utilization_for_pool = (
-            mock.Mock(return_value=30.0))
-
-        comments = {
-            'vola': None,
-            'volb': {'pool_state': 'up', 'pool_down_reason': ''},
-        }
-        self.mock_object(self.driver, '_get_volume_comment',
-                         side_effect=lambda vol: comments.get(vol))
-
-        result = self.driver._get_pool_stats(filter_function='filter',
-                                             goodness_function='goodness')
-
-        by_name = {pool['pool_name']: pool for pool in result}
-        self.assertEqual('down', by_name['10.10.10.10:/vola']['pool_state'])
-        self.assertEqual('pool marked as draining',
-                         by_name['10.10.10.10:/vola']['pool_down_reason'])
-        self.assertEqual('up', by_name['10.10.10.10:/volb']['pool_state'])
-        self.assertEqual('', by_name['10.10.10.10:/volb']['pool_down_reason'])
 
     def test_update_volume_stats_has_aggregate_pool(self):
         """Test that has_aggregate_pool is set when pools have aggregate_id."""

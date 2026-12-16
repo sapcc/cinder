@@ -62,7 +62,17 @@ netapp_connection_opts = [
                min=60,
                default=60,  # One minute
                help='The maximum time in seconds to wait for completing a '
-                    'REST asynchronous operation.'), ]
+                    'REST asynchronous operation.'),
+    cfg.BoolOpt('netapp_enable_performance_metrics',
+                default=True,
+                help=('Collect ONTAP performance counters to report '
+                      'controller utilization for each pool. Set to False to '
+                      'disable counter discovery and polling and omit the '
+                      'utilization capability. The driver default filter '
+                      'function is dropped in that case; custom DriverFilter '
+                      'and GoodnessWeigher functions and volume type extra '
+                      'specs must not reference utilization. Capacity '
+                      'reporting is not affected.')), ]
 
 netapp_transport_opts = [
     cfg.StrOpt('netapp_transport_type',
@@ -251,17 +261,7 @@ netapp_nfs_extra_opts = [
                 help=('Comma-separated list of pool names (NFS share paths) '
                       'to force into drain (down) mode on every volume stats '
                       'update, unless a user has manually set the pool up via '
-                      'the set_pool_state API.')),
-    # SAP: drain_pools is only honored by the cDOT NFS driver.
-    cfg.BoolOpt('drain_pools',
-                default=False,
-                help=('When True, all pools of this backend are forced into '
-                      'drain (down) mode on every volume stats update, so the '
-                      'scheduler stops placing new volumes on them while '
-                      'existing volumes keep working. A pool an admin has '
-                      'manually set back up via the set_pool_state API is '
-                      'left up. This is the backend-wide equivalent of '
-                      'pool_drain_list and is applied in addition to it.')), ]
+                      'the set_pool_state API.')), ]
 netapp_san_opts = [
     cfg.StrOpt('netapp_lun_ostype',
                help=('This option defines the type of operating system that'

@@ -1,0 +1,9 @@
+---
+features:
+  - |
+    NetApp ONTAP performance collection can be disabled per back end with
+    ``netapp_enable_performance_metrics = False``; the default remains ``True``.
+    Disabled pools omit ``utilization`` without changing capacity reporting.
+    The driver default filter function is dropped in that mode, while custom
+    ``DriverFilter``/``GoodnessWeigher`` functions and volume type extra specs
+    must not depend on utilization.

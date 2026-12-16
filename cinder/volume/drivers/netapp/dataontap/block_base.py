@@ -621,6 +621,8 @@ class NetAppBlockStorageLibrary(
 
     def get_default_filter_function(self):
         """Get the default filter_function string."""
+        if not self.perf_library.enabled:
+            return None
         return self.DEFAULT_FILTER_FUNCTION
 
     def get_default_goodness_function(self):
