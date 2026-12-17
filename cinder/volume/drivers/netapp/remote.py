@@ -18,14 +18,19 @@ RPC server and client for communicating with other netapp drivers directly.
 This allows remote calls to be made to a running netapp driver to do work on
 volumes.
 """
+from oslo_config import cfg
 from oslo_log import log as logging
 import oslo_messaging as messaging
+from oslo_utils import timeutils
 
+from cinder.i18n import _
 from cinder import rpc
+from cinder.volume.drivers.netapp import utils as na_utils
 from cinder.volume.rpcapi import VolumeAPI
 from cinder.volume import volume_utils
 
 
+CONF = cfg.CONF
 LOG = logging.getLogger(__name__)
 
 
@@ -44,15 +49,20 @@ class SAPNetappDriverRemoteApi(rpc.RPCAPI):
     def swap_files(self, ctxt, host, vol_name, original_file, new_file,
                    vserver=None):
         cctxt = self._get_cctxt(host=host)
-        return cctxt.call(ctxt, 'swap_files', vol_name=vol_name,
-                          original_file=original_file, new_file=new_file,
-                          vserver=vserver)
+        kwargs = {'vol_name': vol_name,
+                  'original_file': original_file,
+                  'new_file': new_file,
+                  'vserver': vserver}
+        try:
+            return cctxt.call(
+                ctxt, 'sap_swap_files_with_timestamp',
+                sent_at=timeutils.utcnow().isoformat(), **kwargs)
+        except messaging.RemoteError as exc:
+            if exc.exc_type != 'NoSuchMethod':
+                raise
 
-    @volume_utils.trace
-    def get_file_sizes_by_dir(self, ctxt, host, path, vserver=None):
-        cctxt = self._get_cctxt(host=host)
-        return cctxt.call(ctxt, 'get_file_sizes_by_dir', path=path,
-                          vserver=vserver)
+        # The receiver predates sap_swap_files_with_timestamp.
+        return cctxt.call(ctxt, 'swap_files', **kwargs)
 
     @volume_utils.trace
     def get_vserver_for_ip(self, ctxt, host, lif_ip):
@@ -85,14 +95,36 @@ class SAPNetappDriverRemoteService(object):
         self._driver = driver
 
     def swap_files(self, ctxt, vol_name, original_file, new_file, vserver):
-        # swaps 2 files using temp_file
+        # Kept for senders that predate sap_swap_files_with_timestamp.
         return self._driver._swap_files_rpc(flexvol_name=vol_name,
                                             original_file=original_file,
                                             new_file=new_file,
                                             vserver=vserver)
 
+    def sap_swap_files_with_timestamp(self, ctxt, vol_name, original_file,
+                                      new_file, vserver, sent_at):
+        # swaps 2 files using temp_file
+        timestamp = sent_at
+        if isinstance(timestamp, str):
+            timestamp = timeutils.parse_isotime(timestamp)
+        age = timeutils.delta_seconds(
+            timeutils.normalize_time(timestamp),
+            timeutils.utcnow())
+        if age > CONF.rpc_response_timeout:
+            msg = _("Rejecting expired swap_files RPC for %(orig)s "
+                    "(age %(age).1fs > %(timeout)ss).") % {
+                'orig': original_file,
+                'age': age,
+                'timeout': CONF.rpc_response_timeout}
+            LOG.warning(msg)
+            raise na_utils.NetAppDriverException(msg)
+        return self.swap_files(ctxt, vol_name, original_file, new_file,
+                               vserver)
+
     def get_file_sizes_by_dir(self, ctxt, path, vserver):
-        # Returns used bytes of a file
+        # Kept for volume hosts still running pre-qtree-fix code, which looked
+        # up the file sizes from migrate_unattached_qtree. Delete once no such
+        # host is left in the deployment.
         return self._driver.zapi_client.get_file_sizes_by_dir_rpc(path,
                                                                   vserver)
 
