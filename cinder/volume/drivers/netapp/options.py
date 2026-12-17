@@ -62,7 +62,13 @@ netapp_connection_opts = [
                min=60,
                default=60,  # One minute
                help='The maximum time in seconds to wait for completing a '
-                    'REST asynchronous operation.'), ]
+                    'REST asynchronous operation.'),
+    cfg.IntOpt('netapp_rest_http_timeout',
+               min=1,
+               default=60,
+               help='Connection and read inactivity timeout in seconds for '
+                    'each REST HTTP attempt. This does not limit the duration '
+                    'of an asynchronous storage job.'), ]
 
 netapp_transport_opts = [
     cfg.StrOpt('netapp_transport_type',
